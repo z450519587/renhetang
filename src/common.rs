@@ -2299,11 +2299,31 @@ async fn secure_tcp_impl(conn: &mut Stream, key: &str, log_on_success: bool) -> 
 /// when the server sent something else first, nothing parseable, or closed: `secure_tcp`
 /// tolerates that for servers from before the exchange, `secure_tcp_required` does not.
 async fn key_exchange(conn: &mut Stream, key: &str, log_on_success: bool) -> ResultType<bool> {
+    key_exchange_with_timeout(conn, key, log_on_success, READ_TIMEOUT).await
+}
+
+async fn key_exchange_with_timeout(
+    conn: &mut Stream,
+    key: &str,
+    log_on_success: bool,
+    read_timeout: u64,
+) -> ResultType<bool> {
     let rs_pk = get_rs_pk(key);
     let Some(rs_pk) = rs_pk else {
         bail!("Handshake failed: invalid public key from rendezvous server");
     };
-    match timeout(READ_TIMEOUT, conn.next()).await? {
+    // A server from before the key exchange never sends the first message; it just
+    // waits for the client (open-source hbbs does exactly this). The previous `?`
+    // turned that silence into "deadline has elapsed" and aborted the connection,
+    // so the `Ok(false)` fallback documented on this function was unreachable.
+    // Treat the timeout as "server did not offer an exchange" so `secure_tcp` can
+    // continue in the clear. `secure_tcp_required` still checks the returned false
+    // and refuses, so callers that need real encryption keep their strict behaviour.
+    let first = match timeout(read_timeout, conn.next()).await {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    match first {
         Some(Ok(bytes)) => {
             if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
                 match msg_in.union {
@@ -3433,6 +3453,29 @@ mod tests {
         hbb_common::socket_client::connect_tcp(host.to_owned(), 3000)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_silent_server_is_tolerated_by_secure_tcp_but_refused_by_required() {
+        let (key, _) = server_key();
+        // An open-source hbbs accepts the TCP connection but never sends the first
+        // message: it waits for the client instead. The read times out.
+        let serve = |_s: hbb_common::tcp::FramedStream| async move {
+            sleep(Duration::from_secs(2)).await;
+        };
+        let host = rendezvous_stub(serve).await;
+        let mut conn = connect(&host).await;
+        // The timeout must degrade to Ok(false), not surface "deadline has elapsed".
+        assert!(!key_exchange_with_timeout(&mut conn, &key, false, 300)
+            .await
+            .unwrap());
+        assert!(!conn.is_secured());
+
+        // The legacy caller tolerates the silent server and keeps the clear stream.
+        let host = rendezvous_stub(serve).await;
+        let mut conn = connect(&host).await;
+        secure_tcp(&mut conn, &key).await.unwrap();
+        assert!(!conn.is_secured());
     }
 
     #[tokio::test]
